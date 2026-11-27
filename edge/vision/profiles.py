@@ -1,5 +1,5 @@
 # MÍSTNÍ PROFILY OSOB A JEJICH FOTOGRAFIE.
-# JSON obsahuje ID, časy, metadata a embeddingy; JPEG soubory obsahují vybrané výřezy.
+# JSON obsahuje ID, časy, metadata a embeddingy; PNG (dříve JPEG) vybrané výřezy.
 # Úložiště je pro jeden proces EDGE, bez centrální databáze a synchronizace.
 
 """Lokální matching osob a omezená sada průběžně zlepšovaných vzorků.
@@ -12,38 +12,50 @@ import copy
 import json
 import re
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import NamedTuple
 from uuid import uuid4
 
 import cv2
 import numpy as np
 
+from .quality import lighting_condition
+
+
+def _locked(method):
+    """Spojí galerijní operaci do jedné transakce mezi výpočetními vlákny."""
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return call
 
 # Chyba uložených dat; vadný JSON se nepřepíše prázdným.
 class ProfileDataError(ValueError):
     pass
 
 
-# Tři hlavní pohledy mají vyhrazená místa, aby je nezabraly všechny fotky z jedné strany.
-PRIMARY_VIEWS = ("left", "front", "right")
+# Hlavní pohledy včetně shora mají vyhrazená místa; celkový limit určuje Settings.
+PRIMARY_VIEWS = ("left", "front", "right", "above")
 
 
 class MatchResult(NamedTuple):
     """Jeden výsledek hledání v galerii; lze rozbalit jako původní trojici."""
 
     index: int | None  # Pozice v profiles, nikoli person_id; None = žádná přijatá shoda.
-    distance: float | None  # Cosine distance nejlepší shody, menší = podobnější.
-    ambiguous: bool  # Dvě osoby vyšly příliš podobně; takovou shodu nepotvrzujeme.
+    distance: float | None  # Nejbližší vzdálenost i při odmítnutí shody; None = prázdná galerie.
+    ambiguous: bool  # Nejednoznačná nebo hraniční shoda; osobu nepotvrzujeme ani nezakládáme.
 
 
 # Vybere nejlepší vzorek každého hlavního pohledu; vrátí jejich indexy a indexy doplňků.
 def sample_roles(samples):
     """Seznam vzorků → dvojice (mapa hlavních pohledů na indexy, indexy doplňků)."""
     primary = {}  # Např. {"front": 0, "left": 2}; hodnoty jsou pozice ve samples.
-    # DŮLEŽITÁ SMYČKA: vybere nejlepší vzorek pro každý ze tří hlavních pohledů.
+    # DŮLEŽITÁ SMYČKA: vybere nejlepší vzorek každého hlavního pohledu.
     for index, sample in enumerate(samples):
-        view = sample["quality"]["view"]  # Heuristický pohled left/front/right/unknown.
+        view = sample["quality"]["view"]  # Heuristický pohled left/front/right/above/unknown.
         if view in PRIMARY_VIEWS:
             previous = primary.get(view)  # Index dosud nejlepšího vzorku tohoto pohledu.
             if previous is None or sample["quality"]["score"] > samples[previous]["quality"]["score"]:
@@ -77,10 +89,11 @@ class ProfileStore:
     # ==================== NAČTENÍ A VALIDACE ====================
     # Načte data a vytvoří mapu person_id → pozice v seznamu profilů.
     def __init__(self, settings):
+        self.lock = RLock()  # Vnořené match/touch uvnitř zápisu patří do stejné transakce.
         self.settings = settings  # Settings: model, velikost vektoru, limity vzorků a zápisu.
         self.root = Path(settings.data_dir).resolve()  # Kořen všech místních dat EDGE.
         self.path = self.root / "storage" / "profiles.json"  # Centrální JSON tohoto procesu.
-        self.missing_images = 0  # Počet chybějících JPEG zjištěný při načítání.
+        self.missing_images = 0  # Počet chybějících obrázků zjištěný při načítání.
         self.data = self._load()  # Celý dokument {"profiles": [...]} v paměti.
         self.dirty = False  # Příznak neuložené změny časů pozorování.
         self.last_flush = None  # UTC datetime posledního zápisu, nebo None před prvním.
@@ -141,8 +154,10 @@ class ProfileStore:
         assign_sample_roles(samples)  # Starším datům doplníme role bez odstraňování vzorků.
 
     def _validate_sample(self, sample, person_id) -> None:
-        """Ověří jeden uložený vzorek; chybějící JPEG pouze započítá, vrací None."""
-        file = self._sample_path(sample["path"], person_id)  # Ověřená absolutní cesta k JPEG.
+        """Ověří jeden uložený vzorek; chybějící obrázek pouze započítá, vrací None."""
+        file = self._sample_path(sample["path"], person_id)  # Ověřená absolutní cesta k obrázku.
+        if "context_path" in sample:
+            self._sample_path(sample["context_path"], person_id)
         if not file.is_file():
             self.missing_images += 1  # Uložený embedding dál udržuje identitu použitelnou.
         vector = np.asarray(sample["embedding"], dtype=float)  # Vektor pro kontrolu tvaru/čísel.
@@ -152,9 +167,12 @@ class ProfileStore:
         quality = sample["quality"]  # Persistované score, view, fingerprint a další metadata.
         if not 0 <= quality["score"] <= 1:
             raise ValueError
-        if quality["view"] not in ("unknown", "front", "left", "right"):
+        if quality["view"] not in ("unknown", *PRIMARY_VIEWS):
             raise ValueError
         if not re.fullmatch(r"[0-9a-f]{16}", quality["fingerprint"]):
+            raise ValueError
+        if quality.get("embedding_preprocessing", "legacy_bbox_v1") not in (
+                "legacy_bbox_v1", "five_point_similarity_v1"):
             raise ValueError
         if datetime.fromisoformat(sample["captured_at"]).tzinfo is None:
             raise ValueError
@@ -185,6 +203,7 @@ class ProfileStore:
     # Vrací index profilu, vzdálenost a nejednoznačnost; data nemění.
     # ==================== MATCHING A VÝBĚR VZORKU ====================
 
+    @_locked
     def match(self, embedding) -> MatchResult:
         """Embedding → jeden MatchResult; nezapisuje data ani nepotvrzuje track."""
         # Každou osobu zastupuje nejpodobnější vzorek; osoby seřadíme od nejnižší vzdálenosti.
@@ -194,9 +213,11 @@ class ProfileStore:
             for index, profile in enumerate(self.profiles)
         )
         # scores = [(nejmenší distance ke vzorku osoby, index osoby)], vzestupně.
-        if not scores or scores[0][0] > self.settings.match_distance:
+        if not scores:
             return MatchResult(None, None, False)
         distance, index = scores[0]
+        if distance > self.settings.match_distance:
+            return MatchResult(None, distance, distance < self.settings.new_person_distance)
         # Pokud druhá osoba vyjde skoro stejně dobře, výsledek není dost jednoznačný.
         ambiguous = len(scores) > 1 and scores[1][0] - distance < self.settings.match_margin
         return MatchResult(index, distance, ambiguous)
@@ -212,13 +233,25 @@ class ProfileStore:
         # latest je datum poslední uložené fotky, ne posledního detekovaného snímku.
         if (now - latest).total_seconds() < self.settings.sample_interval:
             return None
-        # Chybějící soubor stejného pohledu může vhodná nová fotka obnovit.
+        primary, extras = sample_roles(samples)  # Mapa hlavních pohledů a indexy doplňků.
+        # Chráníme nejlepší pohled každé kamery i v odlišných světelných podmínkách.
+        camera_primary = {}
+        for index, sample in enumerate(samples):
+            camera = sample["quality"].get("camera_id")
+            key = (camera, sample["quality"]["view"], lighting_condition(sample["quality"]))
+            previous = camera_primary.get(key)
+            if previous is None or sample["quality"]["score"] > samples[previous]["quality"]["score"]:
+                camera_primary[key] = index
+        extras = [index for index in extras if index not in camera_primary.values()]
+        # Chybějící soubor obnovíme, ale ponecháme embedding posledního vzorku jiného zdroje.
         missing_view = [i for i, sample in enumerate(samples)
                         if sample["quality"]["view"] == quality["view"]
-                        and not (self.root / sample["path"]).is_file()]
+                        and not (self.root / sample["path"]).is_file()
+                        and (i not in camera_primary.values()
+                             or (sample["quality"].get("camera_id") == quality.get("camera_id")
+                                 and lighting_condition(sample["quality"]) == lighting_condition(quality)))]
         if missing_view:
             return min(missing_view, key=lambda i: samples[i]["quality"]["score"])
-        primary, extras = sample_roles(samples)  # Mapa hlavních pohledů a indexy doplňků.
         view = quality["view"]  # Pohled nového výřezu; unknown neslouží jako hlavní pohled.
         if view in PRIMARY_VIEWS:
             # Chybějící hlavní pohled má přednost před doplňky i s vyšším skóre.
@@ -226,11 +259,25 @@ class ProfileStore:
                 if len(samples) < self.settings.max_samples:
                     return len(samples)
                 return min(extras, key=lambda i: samples[i]["quality"]["score"]) if extras else None
-            index = primary[view]
-            if quality["score"] >= samples[index]["quality"]["score"] + self.settings.quality_improvement:
+            camera = quality.get("camera_id")
+            index = camera_primary.get((camera, view, lighting_condition(quality)))
+            if (index is not None
+                    and quality["score"] >= samples[index]["quality"]["score"] + self.settings.quality_improvement):
                 return index
 
         return self._extra_replacement(samples, quality, extras)
+
+    @staticmethod
+    def _different_conditions(first, second):
+        if first.get("camera_id") != second.get("camera_id"):
+            return True
+        if lighting_condition(first) != lighting_condition(second):
+            return True
+        # Výraz se neoznačuje jako emoce. Jde pouze o změnu viditelné geometrie/světla.
+        thresholds = {"yaw_offset": 0.12, "vertical_ratio": 0.08,
+                      "mouth_width_ratio": 0.10, "brightness": 20.0}
+        return any(key in first and key in second and abs(first[key] - second[key]) >= limit
+                   for key, limit in thresholds.items())
 
     def _extra_replacement(self, samples, quality, extras):
         """Vybere místo pro doplňkový vzorek; vrátí jeden index, nebo None."""
@@ -239,6 +286,7 @@ class ProfileStore:
         near_duplicates = [
             index for index, sample in enumerate(samples)
             if sample["quality"]["view"] == quality["view"]
+            and not self._different_conditions(sample["quality"], quality)
             and (int(sample["quality"]["fingerprint"], 16)
                  ^ int(quality["fingerprint"], 16)).bit_count() <= 6
         ]
@@ -248,13 +296,24 @@ class ProfileStore:
             if not duplicate_extras:
                 return None
             index = min(duplicate_extras, key=lambda i: samples[i]["quality"]["score"])
+        elif sum(sample["quality"]["view"] == quality["view"] for sample in samples) >= (
+                self.settings.samples_per_view if quality["view"] in PRIMARY_VIEWS else 2):
+            same_view = [i for i in extras if samples[i]["quality"]["view"] == quality["view"]]
+            if not same_view:
+                return None
+            index = min(same_view, key=lambda i: samples[i]["quality"]["score"])
         elif len(extras) < self.settings.extra_samples and len(samples) < self.settings.max_samples:
             return len(samples)
         elif extras:
             index = min(extras, key=lambda i: samples[i]["quality"]["score"])
         else:
             return None
-        if quality["score"] >= samples[index]["quality"]["score"] + self.settings.quality_improvement:
+        new_camera_view = quality.get("camera_id") and not any(
+            sample["quality"].get("camera_id") == quality["camera_id"]
+            and sample["quality"]["view"] == quality["view"]
+            and lighting_condition(sample["quality"]) == lighting_condition(quality) for sample in samples)
+        if (new_camera_view
+                or quality["score"] >= samples[index]["quality"]["score"] + self.settings.quality_improvement):
             return index
         return None
 
@@ -262,6 +321,7 @@ class ProfileStore:
 
     # Najde nebo vytvoří osobu z kandidáta.
     # Živá pipeline sem smí dojít až po nasbírání důkazů identity.
+    @_locked
     def observe(self, candidate, now):
         """FaceCandidate + UTC čas → událost; živá pipeline předem potvrzuje důkazy tracku."""
         if not candidate.quality["usable"]:
@@ -272,20 +332,28 @@ class ProfileStore:
         return self._save_observation(candidate, now, index, distance)
 
     # Změní poslední pozorování v paměti a označí data pro budoucí zápis.
+    @_locked
     def touch(self, person_id, now):
         """Nastaví last_seen známého profilu v paměti; vrací None."""
-        self.profiles[self.indexes[person_id]]["last_seen"] = now.isoformat()
+        profile = self.profiles[self.indexes[person_id]]
+        # Vybraný záběr jiné kamery může být starší než poslední uložené pozorování.
+        if now <= datetime.fromisoformat(profile["last_seen"]):
+            return
+        profile["last_seen"] = now.isoformat()
         # Data v paměti obsahují dosud neuloženou změnu.
         self.dirty = True
 
     # Levný předvýběr před embeddingem: lze vzorek této kvality a pohledu uložit?
+    @_locked
     def wants_sample(self, person_id, quality, now):
         """Vrátí bool: má tato osoba místo pro tento užitečný vzorek právě teď?"""
-        return quality["usable"] and self._replacement(
+        return (quality["usable"] and quality["score"] >= self.settings.identity_quality
+                and quality.get("well_exposed", True)) and self._replacement(
             self.profiles[self.indexes[person_id]]["face_samples"], quality, now,
         ) is not None
 
     # Aktualizuje potvrzenou osobu bez prohledávání galerie a zakládání další osoby.
+    @_locked
     def update_person(self, person_id, candidate, now):
         """Vrátí událost aktualizace známého ID; nevyhledává ani nezakládá jinou osobu."""
         return self._save_observation(candidate, now, self.indexes[person_id], None)
@@ -294,7 +362,9 @@ class ProfileStore:
     # Starou fotku odstraní až po úspěšném uložení nové verze dat.
     def _save_observation(self, candidate, now, index, distance):
         """Připraví profil/vzorek a řídí jejich uložení; vrátí jeden slovník události."""
-        if not candidate.quality["usable"]:
+        minimum_quality = self.settings.enrollment_quality if index is None else self.settings.identity_quality
+        if (not candidate.quality["usable"] or candidate.quality["score"] < minimum_quality
+                or not candidate.quality.get("well_exposed", True)):
             return {"status": "poor_quality"}
         vector = np.asarray(candidate.embedding, dtype=float)  # Kontrola vektoru před zápisem.
         if (vector.shape != (self.settings.embedding_size,) or not np.isfinite(vector).all()
@@ -316,12 +386,18 @@ class ProfileStore:
         # Složka osoby vznikne při ukládání; již existující složka nevadí.
         directory.mkdir(parents=True, exist_ok=True)
         # Unikátní název chrání původní fotku při selhání zápisu nového JSON.
-        relative = f"profiles/{profile['person_id']}/face_{candidate.quality['view']}_{uuid4().hex}.jpg"
+        relative = f"profiles/{profile['person_id']}/face_{candidate.quality['view']}_{uuid4().hex}.png"
         file = self._sample_path(relative, profile["person_id"])  # Absolutní cesta nové fotografie.
         # Starou cestu si necháme pro odstranění až po úspěšném uložení náhrady.
         previous = samples[slot]["path"] if slot < len(samples) else None
+        previous_context = samples[slot].get("context_path") if slot < len(samples) else None
         entry = {"path": relative, "captured_at": now.isoformat(),
                  "quality": candidate.quality.copy(), "embedding": candidate.embedding}
+        context_file = None
+        if candidate.context_crop is not None:
+            entry["context_path"] = relative.replace("/face_", "/portrait_")
+            entry["context"] = candidate.context_meta
+            context_file = self._sample_path(entry["context_path"], profile["person_id"])
         if previous is None:
             samples.append(entry)
         else:
@@ -332,9 +408,11 @@ class ProfileStore:
         # available vylučuje chybějící staré JPEG; entry je právě připravovaný nový vzorek.
         # Hlavním obrázkem profilu je nejkvalitnější dostupná fotka.
         profile["representative_image"] = max(available, key=lambda sample: sample["quality"]["score"])["path"]
-        self._commit_profile(profile, index, candidate.crop, file, now)
+        self._commit_profile(profile, index, candidate.crop, file, now,
+                             context_crop=candidate.context_crop, context_file=context_file)
         # Starou fotku odstraníme až nyní, kdy nový JSON odkazuje na její náhradu.
         self._remove_replaced_sample(previous, profile["person_id"])
+        self._remove_replaced_sample(previous_context, profile["person_id"])
         result["status"] = "created" if is_new else "sample_replaced" if previous else "sample_added"
         result["quality"] = candidate.quality["score"]
         result["sample_role"] = entry["role"]
@@ -348,43 +426,50 @@ class ProfileStore:
                 "last_seen": now.isoformat(), "embedding_model": self.settings.model_name,
                 "embedding_normalization": "base", "face_samples": [],
             }
-        self.profiles[index]["last_seen"] = now.isoformat()
-        self.dirty = True
+        self.touch(self.profiles[index]["person_id"], now)
         return copy.deepcopy(self.profiles[index])
 
     # ==================== ZÁPIS NA DISK ====================
 
-    def _commit_profile(self, profile, index, crop, file, now) -> None:
+    def _commit_profile(self, profile, index, crop, file, now, context_crop=None, context_file=None) -> None:
         """Zapíše pracovní profil a teprve potom přijme novou verzi do paměti; návrat None."""
         updated = copy.deepcopy(self.data)  # Celý budoucí JSON oddělený od aktuální verze.
         if index is None:
             updated["profiles"].append(profile)
         else:
             updated["profiles"][index] = profile
-        self._write_sample(crop, file, updated)
+        self._write_sample(crop, file, updated, context_crop, context_file)
         self.data = updated
         self.indexes[profile["person_id"]] = len(self.profiles) - 1 if index is None else index
         self.dirty = False
         self.last_flush = now
 
     def _remove_replaced_sample(self, previous, person_id) -> None:
-        """Odstraní původní již nepoužívaný JPEG, pokud existoval; vrací None."""
+        """Odstraní původní již nepoužívaný obrázek, pokud existoval; vrací None."""
         if previous:
             try:
                 self._sample_path(previous, person_id).unlink(missing_ok=True)
             except OSError:
                 print("Stary nepouzivany vzorek se nepodarilo odstranit.")
 
-    def _write_sample(self, crop, file, updated) -> None:
-        """Zapíše nový JPEG a potom JSON; při selhání uklidí nový JPEG, vrací None."""
+    def _write_sample(self, crop, file, updated, context_crop=None, context_file=None) -> None:
+        """Zapíše původní PNG tváře/portrétu a potom JSON; při chybě vrátí oba zápisy."""
         try:
-            encoded, image = cv2.imencode(".jpg", crop)  # Úspěch převodu a pole JPEG bajtů.
+            # Bezztrátově uloží původní dekódované pixely; žádný resize ani kreslené rámečky.
+            encoded, image = cv2.imencode(".png", crop, [cv2.IMWRITE_PNG_COMPRESSION, 3])
             if not encoded:
                 raise OSError("Vzorek nelze zapsat.")
             file.write_bytes(image.tobytes())
+            if context_file is not None:
+                encoded, image = cv2.imencode(".png", context_crop, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+                if not encoded:
+                    raise OSError("Portret nelze zapsat.")
+                context_file.write_bytes(image.tobytes())
             self._write(updated)
         except Exception:
             file.unlink(missing_ok=True)
+            if context_file is not None:
+                context_file.unlink(missing_ok=True)
             raise
 
     # Zapíše celý JSON do dočasného souboru a jím nahradí původní.
@@ -402,6 +487,7 @@ class ProfileStore:
             temporary.unlink(missing_ok=True)
 
     # Uloží změněné časy po uplynutí intervalu; force=True interval přeskočí.
+    @_locked
     def flush(self, now, force=False):
         """Zapíše změněné časy po intervalu; force interval přeskočí, návrat None."""
         if self.dirty and (force or self.last_flush is None

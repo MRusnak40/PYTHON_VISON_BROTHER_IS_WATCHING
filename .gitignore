@@ -1,6 +1,11 @@
 # Local recovery archive; may contain old camera credentials.
 /TRASH/
 
+# Downloaded model weights; keep their documentation and licenses in Git.
+/edge/models/*.onnx
+/edge/models/*.tflite
+/edge/models/*.part
+
 # Python environments, bytecode and caches
 .venv/
 venv/

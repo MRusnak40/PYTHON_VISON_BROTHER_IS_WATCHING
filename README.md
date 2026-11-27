@@ -7,6 +7,16 @@ kódu. EDGE běží nativně ve vlastním Python prostředí.
 Pro převzetí a pochopení kódu začni průvodcem [Jak funguje EDGE](docs/EDGE_CODE_GUIDE.md):
 pořadí spuštění, tři souběžné smyčky, zpracování snímku a slovník proměnných.
 
+Komerční použití je závazný cíl projektu. Ověřené licence a dosud otevřené
+podmínky konkrétních vah/distribuce jsou v [licenčním přehledu](docs/COMMERCIAL_USE.md).
+Porovnání budoucích modelů je v [doporučení pro 8GB EDGE](docs/MODEL_RECOMMENDATIONS.md),
+návrh výšky v [kalibraci kamery](docs/HEIGHT_CALIBRATION.md). Žádný nový model
+se těmito návrhy neinstaluje.
+
+Volitelný základ backendového API pro programovací úkoly popisuje
+[kontrakt coding API](docs/CODING_TASKS_API.md). Výchozí je vypnutý bez tokenů,
+neprovádí příkazy ani aplikaci změn a není součástí vision pipeline.
+
 ## Předpoklady
 
 Na Windows nainstaluj a spusť [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/)
@@ -93,7 +103,7 @@ spuštěný backend. Konfigurace sama do UI žádná API volání nepřidává.
 EDGE běží přímo na operačním systému kvůli přístupu ke kamerám, síťovým
 adaptérům a systémovým službám. Cílový systém je Linux / Debian / Raspberry Pi
 OS, později se spouštěním přes systemd. Aplikace `edge/main.py` nyní zpracovává
-živé RTSP a udržuje lokální profily; fyzická pipeline zatím nebyla ověřená.
+živé RTSP i USB webkamery a udržuje lokální profily; přesnost identity zatím nebyla ověřená.
 
 ### Spuštění živého zpracování ve Windows
 
@@ -116,18 +126,88 @@ nastavení zpracování a matchingu, `.env` místní přístupové údaje a `.en
 sdílenou šablonu bez hesel. `.env` se načítá nezávisle na pracovní složce.
 
 ```powershell
+.\edge\.venv\Scripts\python.exe -X utf8 scripts/download_occlusion_model.py
+.\edge\.venv\Scripts\python.exe -X utf8 scripts/download_body_models.py
+.\edge\.venv\Scripts\python.exe -X utf8 scripts/download_eye_model.py
 .\edge\.venv\Scripts\python.exe -X utf8 .\edge\main.py
 ```
+
+První příkaz jednorázově stáhne přibližně 57MB model kontroly zakrytí z oficiálního
+balíku OFIQ a ověří jeho SHA-256. Při dalším spuštění ověří existující soubor.
+Váhy jsou ignorované Gitem; původ a licence jsou v [edge/models](edge/models/README.md).
+Modely postavy a ramen přidají přibližně 18 MB, s ověřeným SHA-256 a licencí
+Apache-2.0. Používají existující OpenCV/NumPy, bez další Python knihovny.
+`EDGE_BODY_ENABLED=0` vypne jejich použití. Chybějící model postavy je viditelná
+chyba této funkce; rozpoznávání obličeje pokračuje.
+
+Model MediaPipe FaceMesh V2 pro doplňující korekci očí má 2,55 MB a používá
+stávající TensorFlow Lite s jedním CPU vláknem, bez instalace dalšího SDK.
+Sdílí se mezi kamerami a běží nejvýše čtyřikrát za sekundu dohromady;
+na pomalejším zařízení se rozestup automaticky prodlouží. `EDGE_EYE_INTERVAL=0.5`
+omezí pokusy na dva za sekundu, `EDGE_EYES_ENABLED=0` korekci vypne.
+Přeskočený pokus zachová aktuální MTCNN body, nikdy staré souřadnice očí.
+Původní kontrola zakrytí platí dál. Nejde o rozpoznávání člověka podle duhovky.
+
+Nové vybrané fotografie se ukládají jako bezztrátové PNG z původních dekódovaných
+pixelů, bez zmenšení a rámečků. K tváři se při současně viditelných ramenou uloží
+i původní portrét s rameny. Staré JPEG a embeddingy zůstávají čitelné.
+Limit je 20 vzorků na osobu, nejvýše pět pro každý hlavní pohled
+`front`/`left`/`right`/`above`; galerie se plní postupně kvalitními odlišnými snímky.
+USB výchozí požadavek je 1280×720 a 30 snímků/s, s pokusem použít MJPG.
+Ovladač může požadavek odmítnout: místní Lorgar dodala YUY2 a přibližně 10 snímků/s,
+zatímco v 1080p jen 4,3 snímku/s. Uložené PNG stále používá původní pixely zdroje.
+PNG nezlepší rozmazaný ani nízce kvalitní zdrojový stream. RTSP rozlišení určuje
+zvolený stream a nastavení kamery.
+
+Pro budoucí web je připravené samostatné `EdgeApplication.camera_preview(id)`:
+JPEG nejvýše 480 px, 5 snímků/s, kvalita 45, oddělená metadata tváří a postav.
+Parametry mění `EDGE_WEB_PREVIEW_*`; archivní snímky ani vstup modelů neovlivňují.
+Jde o lokální datové rozhraní pro pozdější HTTP adaptér, frontend jej zatím nevolá.
+Podrobnosti a odhad další práce: [rozbor rozpoznávání](docs/FACE_RECOGNITION_REVIEW.md).
 
 Stejný vstup lze spustit pomocí `-m edge.main` nebo otevřením `edge/main.py`
 a VS Code Run s vybraným `edge/.venv/Scripts/python.exe`. F5 / Ctrl+F5 používá
 konfiguraci `EDGE: aplikace`, která také spouští přímo `edge/main.py`.
 Další vývoj probíhá v aplikačních modulech; historická dema jsou archivovaná
 v `TRASH/edge-cleanup-2026-11-10/edge/demo/`.
-Zobrazí se náhled;
-Q, Esc, zavření okna a Ctrl+C ukončí aplikaci. Čtení RTSP má timeout 10 s;
-při odpojení aplikace oznámí chybu, uloží změněné časy a skončí.
-Nové připojení vyžaduje znovu spustit příkaz.
+Zobrazí se jedno okno rozdělené podle počtu nastavených/nalezených kamer.
+Každá dlaždice ukazuje způsob připojení, zda je kamera nastavená či automaticky
+nalezená, a stav `OVERUJI`, `FUNGUJE` nebo `NEDOSTUPNA`. Dostupnost potvrzuje
+skutečný aktuální obraz. Odpojená kamera neukončí aplikaci; připojení se opakuje.
+Q, Esc, zavření okna a Ctrl+C ukončí aplikaci.
+
+Vpravo nahoře je `Pridat cil (foto)` pro fotografii s jediným čitelným
+obličejem. Po opakované jasné shodě se zobrazí `CIL` a kamera nálezu;
+nejistá shoda zůstane oranžová. Fotografie se zpracovává pouze místně.
+`Odstranit vse` → `Potvrdit smazani` vyčistí osoby, cíle, jejich fotky,
+pozorování i neodeslané události a obnoví rozpoznávání od nuly.
+Příjem kamer pokračuje, modely/nastavení a původní vybraná fotka zůstanou.
+
+Detekce tváří, embeddingy a sekundární postavy/PNG mají oddělené pracovní
+toky. Cílová odezva po přípravě modelů je známá osoba 1–5 s a nová 3–10 s;
+není to časem vynucené potvrzení ani záruka pro každou kameru a počet lidí.
+
+Rámeček tváře je červený pro neznámou/nepotvrzenou identitu, oranžově blikající
+pro možnou shodu či nové ověřování a zelený pro potvrzený track. Blikání řeší
+jen renderer. Kolem postavy se obdélník nekreslí; zůstávají tři podpůrné body.
+Tato poslední úprava byla připravená bez spouštění a čeká na živé ověření.
+
+Fyzické webkamery se automaticky hledají v inventáři OS na indexech 0–3; virtuální
+zdroje (například AMD Privacy View) se neotevírají. Rozsah mění
+`EDGE_USB_SCAN_LIMIT` (0 vypne hledání, nejvýše 16 indexů). Pro samotnou webkameru
+může být `CAMERA_RTSP_URL` prázdná. Nalezená kamera není trvale nastavená:
+pro stálý název a dlaždici i před prvním úspěšným připojením ji přidej do
+`EDGE_CAMERAS` v místním `.env`, například:
+
+```dotenv
+EDGE_CAMERAS='[{"id":"webcam-front","name":"Webkamera","type":"usb","index":0}]'
+```
+
+Seznam může obsahovat také další RTSP kamery s `type: "rtsp"` a `url` místo `index`.
+Původní `CAMERA_RTSP_URL` se přidá jako síťová kamera, pokud v seznamu ještě není.
+USB index závisí na pořadí zařízení v OS a může se po změně zapojení změnit.
+USB žádá nativních 1280×720; požadavek mění `EDGE_USB_WIDTH` a `EDGE_USB_HEIGHT`.
+Skutečný rozměr závisí na ovladači a je uvedený ve stavových datech.
 
 ### Připojení jiné RTSP kamery
 
@@ -147,13 +227,35 @@ upravených souborů. `TRASH/` je ignorovaný Gitem.
 
 Náhled EDGE běží odděleně od inference; čtecí vlákno mezitím
 uchovává jen poslední snímek. Výkon živého běhu není změřený.
+Rámečky se publikují hned po detekci; mezi detekcemi je v malém obraze posouvá
+optický tok. Text identity se může doplnit později. Výpočet polohy pro GUI
+nepotvrzuje identitu ani neukládá pozorování.
+
+Pro notebook i Raspberry Pi 5 lze nastavit rozlišení, interval a běh bez okna
+proměnnými `EDGE_*` v `.env.example`. Vstup pro budoucí backend je
+`EdgeApplication.apply_command({"operation": "set_vision", "face_recognition_enabled": False})`.
+Formát, chování mezi snímky, režim bez GUI a omezení jsou popsané v
+[průvodci EDGE](docs/EDGE_CODE_GUIDE.md#8-vstup-pro-budoucí-backend-a-nastavení-zařízení).
+Síťový klient ani backend příkazů zatím nejsou implementované.
 
 ### Živá identita, tracking a odezva
 
-`main.py` čte RTSP a vykresluje nejnovější obraz. Jedno pracovní vlákno
-v `vision/live.py` zpracovává snímky pomocí `VisionPipeline`. Má právě jedno
-čekající místo: další příchozí snímek starý čekající přepíše. Kamera má také
-jediný slot pro poslední načtený snímek. Nevzniká rostoucí fronta ani dohánění
+`main.py` přebírá aktuální obrazy od `CameraManager` a předává je do mřížky.
+Omezený fond v `vision/live.py` obsluhuje právě online kamery. Každá má vlastní
+`VisionPipeline` a tracking; každé výpočetní vlákno má vlastní měnitelné modelové
+kontexty. Galerie je společná a její operace chrání zámek.
+Každá kamera má právě jedno čekající místo: nový snímek starý čekající přepíše.
+`EDGE_PROCESS_INTERVAL` má výchozí hodnotu 0: další nejnovější snímek se
+zpracuje ihned po dokončení výpočtu. Kladná hodnota omezuje začátky výpočtů
+pro každou kameru zvlášť. `EDGE_VISION_WORKERS` je strop souběhu; aktivuje se
+jen tolik výpočetních vláken, kolik je online kamer, nejvýše do tohoto stropu.
+Po odpojení kamery se přebytečná vlákna po dokončení snímku uspí.
+Během její pauzy může worker zpracovat jinou kameru; rychlá kamera nepředbíhá
+ostatní přepisováním svého slotu. Při odpojení se čekající snímky, anotace a tracking
+uvolní. Po návratu stejného ID nesmí rozpracovaný starý výpočet obnovit jeho anotace.
+`camera_status()["vision"]` obsahuje počty zpracovaných/přeskočených vstupů,
+poslední dobu výpočtu a stáří jeho vstupu pro každou kameru.
+Čtečka kamery má také jediný slot pro poslední načtený snímek. Nevzniká rostoucí fronta ani dohánění
 historických snímků. Náhled se během embeddingu nemusí čekáním zastavit.
 Při ukončení se dokončí případný právě běžící výpočet a teprve pak se
 uloží poslední časy, aby do JSON nezapisovala dvě vlákna současně.
@@ -163,14 +265,17 @@ Dočasný track má vlastní `track_id`; do JSON se neukládá. Neznámý track
 sbírá kvalitní důkazy, teprve poté se naváže na trvalý `person_id`:
 
 - Dvě jasné shody s týmž existujícím profilem vytvoří vazbu.
-- Tři konzistentní použitelné embeddingy bez přijatelné shody mohou vytvořit
-  jeden nový profil. Nekonzistentní důkazy nebo nejasná shoda zakládání odloží.
-- Navázaný track už pro každý pohled neprohledává galerii a nemůže vytvořit
-  jiný profil. Přímo aktualizuje svoji osobu. Před embeddingem dalšího vzorku
-  se nejdřív zkontroluje kvalita a skutečná možnost přidání/náhrady.
+- První návštěvník prázdné galerie se založí po třech kvalitních konzistentních
+  pozorováních / 0,6 s, další po pěti / 2 s, s čitelným pohledem zepředu nebo shora. Zakrytí,
+  nevhodná expozice a hraniční podobnost se známou osobou založení odkládají.
+- Souvislá známá hlava nebo postava drží ID bez dalších embeddingů a nových
+  vzorků. Výpadek těla sám nezruší souvislou hlavu; tělo drží identitu bez tváře.
 - Při nejasném prostorovém překryvu se vazby raději zahodí. Po ztrátě
-  detekce delší než 1,5 s track zanikne; při návratu se identita řeší znovu
-  proti existujícím profilům. Krátká ztráta detekce vazbu zachová.
+  detekce delší než 1,5 s od posledního skutečného pozorování track zanikne;
+  při návratu se identita řeší znovu proti existujícím profilům. Krátký vnitřní
+  výpadek do 1 s může zachovat vazbu, pokud návrat splní pohybové kontroly.
+  Zmizení po pohybu ven přes okraj či nejasné překřížení ji zruší ihned.
+  Bez pozorování se potvrzený objekt nevykresluje. Tělo samo nového člověka nerozpozná.
 
 Jde o jednoduchý prostorový tracker, ne ověřené sledování při křížení lidí,
 rychlém pohybu nebo úplném zakrytí tváře. Pokud někdo jiný obsadí stejnou
@@ -181,24 +286,39 @@ Nastavení je soustředěné v `edge/config/settings.py`:
 
 | Nastavení | Výchozí hodnota | Význam |
 |---|---:|---|
-| `process_interval` | 0,25 s | Pauza mezi dokončením detekce a dalším zpracováním |
-| `recognition_interval` | 0,4 s | Nejmenší rozestup rozpoznávání neznámého tracku |
-| `quality_interval` | 0,75 s | Hodnocení kandidáta u známého tracku |
+| `process_interval` | 0 s | Bez umělé pauzy; kladná hodnota omezuje interval začátků zpracování jedné kamery |
+| `recognition_interval` | 0,2 s | Nejmenší rozestup rozpoznávání neznámého tracku |
+| `quality_interval` | 0,4 s | Hodnocení kandidáta u známého tracku |
 | `detection_width` | 960 px | Největší šířka pro MTCNN, bez zvětšování malých vstupů |
-| `sample_interval` | 2 s | Nejmenší rozestup zápisů fotek jednoho profilu |
-| `identity_observations` / `match_observations` | 3 / 2 | Potvrzení nové / existující identity |
+| `sample_interval` | 0,5 s | Nejmenší rozestup zápisů fotek jednoho profilu |
+| `identity_observations` / `match_observations` | 3 / 2 | Založení první osoby v prázdné galerii / potvrzení známé identity |
+| `new_person_observations` / `new_person_min_duration` | 5 / 2 s | Založení další osoby v neprázdné galerii |
+| `reacquisition_grace` | 6 s | Odklad nové blízké osoby po krátké ztrátě známé stopy; nepotvrzuje identitu |
 | `identity_quality` | 0,65 | Přísnější kvalita pro ustavení identity |
+| `enrollment_quality` | 0,80 | Ještě přísnější kvalita pro novou osobu |
+| `identity_min_duration` | 0,6 s | Nejmenší rozestup důkazů první osoby v prázdné galerii |
+| `max_samples` / `samples_per_view` | 20 / 5 | Nejvýše vzorků celkem / na hlavní pohled |
+| `new_person_distance` | 0,65 | Rozmezí nad 0,30 a pod 0,65 zůstává nejisté, bez nového profilu |
 | `track_timeout` / `track_iou` / `track_margin` | 1,5 s / 0,20 / 0,10 | Ztráta detekce, překryv a nejasné přiřazení |
+| `track_recovery_window` | 1 s | Rezerva krátkého vnitřního výpadku; návrat musí splnit pohybové kontroly |
 | `metrics_interval` | 5 s | Interval jednoduchého měření do terminálu |
 
 Detekce používá zmenšený obraz. Souřadnice i landmarky se převedou zpět
-a výřez, hodnocení jeho kvality i uložený JPEG používají původní rozlišení.
+a výřez, hodnocení jeho kvality i nové uložené PNG používají původní rozlišení.
 RTSP rozlišení ani kvalita kamery se nemění.
 
 Terminál hlásí FPS oznámené kamerou, skutečnou četnost náhledu a zpracování,
 počet embeddingů/matchingů za sekundu, průměrný čas embeddingu a detekce
 a počet přeskočených čekajících snímků. Limit počtu snímků není slib FPS.
 Čas embeddingu zahrnuje i tvorbu vybraných vzorků známých osob.
+
+Při společné krátké kontrole 2026-11-18 dodávala webkamera ve 720p přibližně
+10 snímků/s a RTSP přibližně 14,2 snímku/s. Po načtení modelů probíhalo dohromady
+7,8–7,9 zpracování/s, s rovným počtem 41 dokončených vstupů z každé kamery.
+Jde o běh bez GUI a bez výpočtu embeddingů v dané scéně. Plánování bylo samostatně
+ověřené i se 16 simulovanými zdroji; není to důkaz výkonu 16 skutečných kamer.
+Modely se stále počítají postupně v jednom sdíleném workeru. Při přetížení klesá
+četnost zpracování každé kamery, počet čekajících snímků ale neroste s časem.
 
 Kontrolované měření bez kamery 2026-10-19: u 100 zpracovaných syntetických
 pozorování stejné nezměněné tváře původní cesta volala embedding/matching
@@ -209,15 +329,17 @@ nikoli měření FPS, latence nebo přesnosti na živé kameře.
 
 ### Co se ukládá a co uvidíš
 
-- Nový track po třech kvalitních konzistentních pozorováních bez shody:
+- Nový track po konzistentní sérii bez shody: při q≥0,80 první osoba 3 záběry /
+  nejméně 0,6 s a další nová 5 / 2 s; při q od 0,70 se vyžaduje 5 / 1 s,
+  respektive 7 / 3 s. Nutná je také expozice, viditelnost a opěrný pohled.
   `Tn -> person-XXXX: created`, nový adresář
   a záznam v `edge/storage/profiles.json`. Existující ID/adresáře se nepřepisují;
   pokud už je `person-0001` rezervovaný adresář, první nové ID bude vyšší.
 - Stejná osoba v navázaném tracku používá stejné ID i při změně úhlu. Aktualizuje
   `last_seen`; každý snímek se neukládá. Neviditelná/nekvalitní tvář nevytvoří profil.
-- Chybějící pohled zleva, zepředu nebo zprava má přednost. Odlišný užitečný
+- Chybějící pohled zleva, zepředu, zprava nebo shora má přednost. Odlišný užitečný
   vzorek může přidat `sample_added`. Lepší kandidát může vyvolat
-  `sample_replaced` i po zaplnění pěti míst. Zápisy vzorků dělí alespoň 2 s;
+  `sample_replaced` i po zaplnění 20 míst. Zápisy vzorků dělí alespoň 0,5 s;
   pro zlepšení již obsazeného pohledu/doplňku je potřeba rozdíl skóre alespoň
   0,05. Nový chybějící pohled může nahradit doplněk i s nižším skóre,
   pokud prošel základní kvalitou. Podobné výřezy omezuje
@@ -227,14 +349,20 @@ nikoli měření FPS, latence nebo přesnosti na živé kameře.
   podobnost, nikoli pravděpodobnost identity. Nejistá shoda mezi dvěma profily
   se přeskočí a v náhledu zobrazí `nejista shoda`.
 
-Výchozí limit je 5 vzorků: jeden hlavní zleva (`left`), zepředu (`front`)
-a zprava (`right`), nejvýše dva další vizuálně odlišné doplňky (`extra`).
+Výchozí limit je 20 vzorků, nejvýše pět pro hlavní zleva (`left`), zepředu (`front`),
+zprava (`right`) a shora (`above`). Jeden pro každý směr je hlavní, další odlišné
+vzorky jsou doplňky (`extra`).
 V JSON má každý vzorek atribut `role`. Doplňky neobsadí místa rezervovaná
-pro dosud nezachycené hlavní pohledy. Tři hlavní fotky stačí;
-další dvě nejsou povinné. Chybějící pohled lze uložit až poté, co se osoba
+pro dosud nezachycené hlavní pohledy. Není nutné zaplnit všech 20 míst.
+Chybějící pohled lze uložit až poté, co se osoba
 příslušným směrem otočí a vznikne použitelný výřez. Fotky se negenerují ani
 nezrcadlí. Levá/pravá označuje orientační směr tváře v obrazu podle landmarků,
 nikoli anatomickou stranu s ověřeným úhlem. Úplný boční profil nemusí MTCNN rozpoznat.
+Před embeddingem a kontrolou zakrytí se tvář zarovná podle očí, nosu a úst.
+Expozice se kontroluje kolem těchto částí; světlé čelo/pozadí samo nerozhoduje.
+Model Facenet512/base a staré vektory zůstávají. Nové vzorky mají značku
+`embedding_preprocessing` a relativní landmarky. Podrobná diagnostika a rozbor
+GitHub projektů jsou v [rozboru pohledu shora](docs/FACE_RECOGNITION_REVIEW.md).
 Složka pak vypadá například takto (skutečné názvy mají celé náhodné UUID):
 
 ```text
@@ -289,11 +417,11 @@ vzorku a případně reprezentativní obrázek. `first_seen` zůstává stejné,
 `last_seen` se posouvá v UTC. Jde o čas pozorování, nikoli důkaz délky pobytu.
 JSON se při změně vzorků zapisuje přes dočasný soubor a atomickou náhradu;
 samotné časy se ukládají po 5 s a při řádném ukončení. Při pádu procesu
-může zůstat nereferencovaný JPEG, ale starý vzorek se nemaže před uložením JSON.
+může zůstat nereferencovaný obrázek, ale starý vzorek se nemaže před uložením JSON.
 Spouštěj jen jednu instanci nad stejným úložištěm.
 
 Prázdný/chybějící JSON a chybějící datové složky jsou podporované. Neplatný
-JSON nebo jiný model zastaví start bez přepsání souboru. Chybějící JPEG
+JSON nebo jiný model zastaví start bez přepsání souboru. Chybějící obrázek
 vyvolá upozornění, embedding zůstává použitelný pro matching. Další vhodný
 vzorek stejného pohledu může chybějící fotku obnovit i s nižším skóre;
 reprezentativní obrázek se pak vybere z dostupných fotek.
@@ -307,15 +435,25 @@ odpovídá výchozí hodnotě instalovaného DeepFace pro Facenet512. Kvalita
 v `vision/quality.py` hodnotí velikost, ostrost, jas a detekční skóre.
 Prahy ani hrubé rozlišení pohledů zatím nejsou kalibrované na této kameře;
 chybná shoda i vytvoření duplicitní identity po ztrátě tracku jsou možné.
-`VisionPipeline` přijímá snímek a časy a nezná přenosový protokol ani značku kamery. USB/MP4 adaptéry
-nebyly v tomto úkolu přidané. Souběžná práce se stejným JSON více procesy
+`VisionPipeline` přijímá snímek a časy a nezná přenosový protokol ani značku kamery.
+RTSP i USB používají tento společný postup; MP4 adaptér zatím není implementovaný.
+Souběžná práce se stejným JSON více procesy
 zůstává nepodporovaná.
 
 ### Ověření EDGE
 
-Testy byly při úklidu 2026-11-10 přesunuté do
+Aktuální testy odezvy, optického toku, přepínačů za běhu a běhu bez GUI jsou
+v `tests/test_edge_runtime.py`. Spuštění z kořene projektu:
+
+```powershell
+.\edge\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -v
+```
+
+Starší testy byly při úklidu 2026-11-10 přesunuté do
 `TRASH/edge-cleanup-2026-11-10/edge/tests/`. Před přesunem prošlo všech 51 testů.
 Návod k jejich obnovení je v `TRASH/edge-cleanup-2026-11-10/README.md`.
+Jejich staré náhrady workeru v testech GUI vyžadují doplnění `preview_snapshot()`;
+aktuální chování GUI i běh bez okna ověřuje nová sada v `tests/`.
 Kontrola syntaxe aktivního kódu:
 
 ```powershell
@@ -387,7 +525,9 @@ edge/.venv/bin/python -m pip install -r edge/requirements.txt
 Aktuální aplikace ukládá lokální stav do `edge/storage` a fotografie do
 `edge/profiles`. Jejich obsah je ignorovaný Gitem s výjimkou `.gitkeep`.
 Prázdná nepoužívaná složka `edge/output` byla přesunutá do archivu v `TRASH`.
-Složky `edge/recordings` a `edge/targets` nyní aplikace nepoužívá.
+`edge/targets` obsahuje reference vybrané tlačítkem `Pridat cil (foto)`;
+celé postavy a historie jsou v `edge/storage/body-samples` a místní SQLite.
+MP4 zdroj z `edge/recordings` zatím není implementovaný.
 
 `edge/requirements.txt` obsahuje DeepFace, TensorFlow, tf-keras a RetinaFace.
 Na Windows s Pythonem 3.12 prošly importy a jednoduchý výpočet TensorFlow.

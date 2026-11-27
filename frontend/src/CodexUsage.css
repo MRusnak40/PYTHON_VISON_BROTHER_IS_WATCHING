@@ -1,0 +1,25 @@
+.codex-usage {
+  margin: 24px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  text-align: left;
+}
+
+.codex-usage form,
+.codex-usage li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.codex-usage label,
+.codex-usage small { flex-basis: 100%; }
+.codex-usage input { min-width: 0; flex: 1; padding: 8px; }
+.codex-usage button { padding: 8px 12px; cursor: pointer; }
+.codex-usage ul { list-style: none; padding: 0; }
+.codex-usage li { margin-block: 8px; }
+.codex-usage meter { width: min(240px, 100%); }
+.codex-usage .quota-blocked { color: #bf6510; }
+.codex-usage .quota-ready { color: #227540; }

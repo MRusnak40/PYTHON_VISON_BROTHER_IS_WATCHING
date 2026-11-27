@@ -1,0 +1,11 @@
+MediaPipe FaceMesh V2, official float16/1 Face Landmarker model component.
+Authors listed in the Google model card: Geng Yan and Ivan Grishchenko, Google.
+Model card date: 2022-09-15. Licensed under Apache License, Version 2.0.
+Model card: https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf
+Source bundle: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+Bundle member: face_landmarks_detector.tflite
+Local filename: face_mesh_v2.tflite
+The weights are extracted without modification. No face detector, blendshape
+network or geometry metadata from the bundle is distributed by this adapter.
+The application's ROI and eye-fusion adapter is separate application code.
+See FACE_MESH_LICENSE.txt and README.md for the source and verification hashes.
